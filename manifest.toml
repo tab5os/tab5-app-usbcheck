@@ -1,0 +1,18 @@
+# USB-A sample app (M6.4): lists what is plugged into the USB-A port, opens
+# disks and serial devices, and runs the hardware self-check.
+id          = "com.tab5os.usbcheck"
+name        = "USB check"
+version     = "1.0.0"
+min_os      = "0.6"
+entry       = "main.lua"
+orientation = "landscape"
+memory_mb   = 2
+permissions = ["usb.host"]
+
+[[commands]]
+id    = "selfcheck"
+title = "USB: run the self-check"
+
+[[commands]]
+id    = "cycle"
+title = "USB: power-cycle the port"
