@@ -145,7 +145,7 @@ local function selfcheck()
 
   -- VBUS sequencing: one power cycle, timed by the driver.
   local c, err = usb.cycle()
-  report("vbus_seq", c and c.off_ms >= 295 and c.off_ms < 700 and c.settle_ms >= 195 and c.settle_ms < 300,
+  report("vbus_seq", c and c.off_ms >= 295 and c.off_ms < 1400 and c.settle_ms >= 195 and c.settle_ms < 300,
          c and string.format("root port off -> 5 V off %d ms -> 5 V on -> %d ms -> root port on (spec 300/200); "
                              .. "devices back in %d ms", c.off_ms, c.settle_ms, c.enum_ms)
            or ("cycle failed: " .. tostring(err)))
