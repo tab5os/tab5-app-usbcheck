@@ -188,6 +188,144 @@ local function selfcheck()
   refresh()
 end
 
+-- ---- M8 check: descriptors, the hub tree, raw transfers, capture -------------------------
+-- Needs developer mode: usb.raw is asked for in every run.
+
+local function hexs(s) return (s:gsub(".", function(c) return string.format("%02x", c:byte()) end)) end
+
+local function m8check()
+  if running then return end
+  running, fails = true, 0
+  local ok, err = pcall(function()
+    local devs = usb.devices()
+    if #devs == 0 then
+      report("descriptors", "skip", "nothing attached to USB-A")
+    else
+      local parts, good = {}, true
+      for _, d in ipairs(devs) do
+        local ds = usb.descriptors(d)
+        local nif = ds and ds.interfaces and #ds.interfaces or 0
+        good = good and ds and ds.vid == d.vid and ds.pid == d.pid and #ds.device == 18 and nif > 0
+        local kinds = {}
+        for _, i in ipairs(ds and ds.interfaces or {}) do kinds[#kinds + 1] = i.kind .. "/" .. #i.endpoints .. "ep" end
+        parts[#parts + 1] = string.format("%s usb %s, %d interface(s) %s, %d mA", d.vidpid, ds and ds.usb or "?", nif,
+                                          table.concat(kinds, ","), ds and ds.power_ma or 0)
+      end
+      report("descriptors", good, table.concat(parts, "; "))
+    end
+
+    -- Tree: every device's parent is a hub that is attached too.
+    local by_addr, hubs, tree_ok = {}, 0, true
+    for _, d in ipairs(devs) do by_addr[d.addr] = d; if d.kind == "hub" then hubs = hubs + 1 end end
+    for _, d in ipairs(devs) do
+      if d.parent_addr ~= 0 and not (by_addr[d.parent_addr] and by_addr[d.parent_addr].kind == "hub") then tree_ok = false end
+    end
+    if hubs == 0 then
+      report("hub_tree", "skip", string.format("no hub attached (%d device(s) on the root port)", #devs))
+    else
+      report("hub_tree", tree_ok, string.format("%d hub(s), %d device(s), parents consistent", hubs, #devs))
+    end
+
+    local dev = devs[1]
+    if not dev then
+      report("raw_control", "skip", "nothing attached")
+    else
+      local h = usb.raw(dev)
+      local dd, e1 = h:control{ dir = "in", request = 6, value = 0x0100, length = 18 }
+      local cd, e2 = h:control{ dir = "in", request = 6, value = 0x0200, length = 9 }
+      local stv = h:control{ dir = "in", request = 0, length = 2 }
+      local cached = usb.descriptors(dev)
+      local same = dd and cached and dd == cached.device
+      report("raw_control", same and cd and #cd == 9 and stv and #stv == 2,
+             string.format("GET_DESCRIPTOR device %s (matches cache: %s), config head %s, GET_STATUS %s",
+                           dd and hexs(dd) or tostring(e1), tostring(same), cd and hexs(cd) or tostring(e2),
+                           stv and hexs(stv) or "?"))
+      -- A vendor request nobody implements: the device should stall it, and the handle stays usable.
+      local v, verr = h:control{ dir = "in", type = "vendor", request = 0x5A, length = 4, timeout = 500 }
+      local again = h:control{ dir = "in", request = 6, value = 0x0100, length = 8 }
+      report("raw_stall", again ~= nil, string.format("vendor request 0x5A -> %s; next request %s",
+                                                     v and ("answered " .. hexs(v)) or tostring(verr),
+                                                     again and "fine" or "failed"))
+      local cok, cerr = h:claim(0)
+      if dev.kind == "msc" or dev.kind == "keyboard" or dev.kind == "mouse" then
+        report("raw_claim_guard", cok == nil, "claiming interface 0 of a " .. dev.kind .. " the class driver holds: " ..
+               tostring(cerr or "allowed!"))
+      else
+        report("raw_claim_guard", "skip", "device has no class driver holding interface 0 (" .. dev.kind .. ")")
+        if cok then h:release(0) end
+      end
+      h:close()
+      report("raw_closed", usb.status().raw == 0, "raw handles open after close: " .. tostring(usb.status().raw))
+    end
+
+    -- Capture: everything submitted while a 256 KB bench runs on the disk.
+    local disk = find("msc")
+    local cap, cerr = usb.capture{ buffer_kb = 2048, snaplen = 64 }
+    if not cap then
+      report("capture", false, "capture failed: " .. tostring(cerr))
+    else
+      local b
+      if disk then
+        local hd = usb.open(disk)
+        b = hd:bench(256 * 1024)
+        hd:close()
+      else
+        timer.sleep(500)
+      end
+      cap:stop()
+      local st = cap:stats()
+      local bytes, path = cap:save("data:/usb-m8.pcap")
+      print("USBM8PCAP " .. tostring(path) .. " " .. tostring(bytes))
+      report("capture", (st.records > 20 or not disk) and bytes and bytes >= 24,
+             string.format("%d records, %d bytes, %d dropped%s; saved %s (%s bytes)", st.records, st.bytes, st.dropped,
+                           b and string.format(" during a %d KB bench", b.bytes // 1024) or "", tostring(path),
+                           tostring(bytes)))
+      cap:close()
+    end
+
+    -- Classes nothing here can exercise without a device.
+    local function skip_unless(kind, step, what)
+      local d = find(kind)
+      if d then report(step, true, d.vidpid .. " " .. d.name .. " found (" .. what .. ")")
+      else report(step, "skip", "no " .. what .. " attached") end
+    end
+    local pad = find("gamepad")
+    if pad then
+      local gp = usb.gamepad(pad)
+      local n = 0
+      gp:on_input(function(st) n = n + 1 end)
+      timer.sleep(1000)
+      local st = gp:state()
+      gp:close()
+      report("gamepad", st ~= nil, string.format("%s %s: %d button(s), axes x=%.2f y=%.2f, %d input reports in 1 s",
+                                                 pad.vidpid, pad.name, #st.buttons, st.axes.x or 0, st.axes.y or 0, n))
+    else
+      report("gamepad", "skip", "no gamepad attached")
+    end
+    skip_unless("mouse", "mouse_pointer", "USB mouse")
+    skip_unless("serial", "serial_chip", "USB-serial adapter")
+    local md = find("midi")
+    if md then
+      local m = usb.midi(md)
+      local got = {}
+      m:on_message(function(b) got[#got + 1] = hexs(b) end)
+      local sent = m:send(0x90, 60, 100)
+      timer.sleep(500)
+      m:close()
+      report("midi", sent, string.format("%s %s: note on sent, %d message(s) in (%s)", md.vidpid, md.name, #got,
+                                         table.concat(got, " ")))
+    else
+      report("midi", "skip", "no USB-MIDI device attached")
+    end
+    skip_unless("video", "uvc", "UVC camera (spike S15)")
+    skip_unless("ethernet", "ethernet", "CDC-ECM/NCM adapter (spike S15)")
+  end)
+  if not ok then report("m8", false, tostring(err)) end
+  print(string.format("SELFCHECK %s DONE %s", ID, fails == 0 and "PASS" or "FAIL"))
+  running = false
+  refresh()
+end
+
 -- ---- UI ----------------------------------------------------------------------------------
 
 local win = ui.window{
@@ -211,6 +349,7 @@ usb.on("change", function(d) refresh() end)
 
 function on_command(id)
   if id == "selfcheck" then selfcheck()
+  elseif id == "m8check" then m8check()
   elseif id == "cycle" then usb.cycle(); refresh() end
 end
 
