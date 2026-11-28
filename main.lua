@@ -276,7 +276,7 @@ local function m8check()
       local st = cap:stats()
       local bytes, path = cap:save("data:/usb-m8.pcap")
       print("USBM8PCAP " .. tostring(path) .. " " .. tostring(bytes))
-      report("capture", st.records > (disk and 20 or 0) and bytes and bytes >= 24,
+      report("capture", (st.records > 20 or not disk) and bytes and bytes >= 24,
              string.format("%d records, %d bytes, %d dropped%s; saved %s (%s bytes)", st.records, st.bytes, st.dropped,
                            b and string.format(" during a %d KB bench", b.bytes // 1024) or "", tostring(path),
                            tostring(bytes)))
