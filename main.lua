@@ -16,7 +16,8 @@ end
 
 local function refresh()
   local items = {}
-  for _, d in ipairs(usb.devices()) do items[#items + 1] = describe(d) end
+  cur_devs = usb.devices()
+  for _, d in ipairs(cur_devs) do items[#items + 1] = describe(d) end
   if #items == 0 then items[1] = "Nothing attached\tplug a device into USB-A" end
   s.devs = items
   local st = usb.status()
@@ -328,15 +329,57 @@ end
 
 -- ---- UI ----------------------------------------------------------------------------------
 
+local cur_devs = {}
+
+local function inspect_dev(_, i)
+  local d = cur_devs[i]
+  if not d then return end
+  local ds = usb.descriptors(d)
+  local lines = {
+    string.format("%s (%s) · %s speed", d.name, d.vidpid, d.speed),
+    string.format("Class: %s · Kind: %s · Hub depth: %d", d.class, d.kind, d.depth or 0),
+  }
+  if ds then
+    lines[#lines + 1] = string.format("USB %s · MaxPower %d mA · %d interface(s)", ds.usb or "?", ds.power_ma or 0, #(ds.interfaces or {}))
+    for _, inf in ipairs(ds.interfaces or {}) do
+      lines[#lines + 1] = string.format("  IF %d: %s (%d ep)", inf.number, inf.kind, #(inf.endpoints or {}))
+    end
+  end
+  if d.kind == "msc" then
+    local c = ui.dialog(d.name, table.concat(lines, "\n"), { "Close", d.mounted and "Unmount" or "Mount", "Bench 256K" })
+    if c == 2 then
+      local h = usb.open(d)
+      if h then
+        if d.mounted then h:unmount(); log("Unmounted " .. d.name) else h:mount(); log("Mounted " .. d.name) end
+        h:close()
+        refresh()
+      end
+    elseif c == 3 then
+      local h = usb.open(d)
+      if h then
+        log("Benchmarking " .. d.name .. " (256 KB)...")
+        local b, err = h:bench(256 * 1024)
+        log(b and string.format("Bench: write %d KB/s, read %d KB/s, ok=%s", b.write_kbs, b.read_kbs, tostring(b.verified))
+              or ("Bench failed: " .. tostring(err)))
+        h:close()
+      end
+    end
+  else
+    ui.dialog(d.name, table.concat(lines, "\n"), { "OK" })
+  end
+end
+
 local win = ui.window{
   title = "USB check",
   ui.split{ ratio = 0.5,
-    ui.list{ items = s.bind.devs },
+    ui.list{ items = s.bind.devs, on_activate = inspect_dev },
     ui.column{
       ui.text{ s.bind.status, wrap = true },
       ui.row{
         ui.button{ "Self-check", key = "s", on_press = function() selfcheck() end },
-        ui.button{ "Power-cycle", key = "c", on_press = function() usb.cycle(); refresh() end },
+        ui.button{ "M8 check", key = "m", on_press = function() m8check() end },
+        ui.button{ "Cycle", key = "c", on_press = function() usb.cycle(); refresh() end },
+        ui.button{ "Clear", key = "Ctrl+K", on_press = function() s.log = {} end },
       },
       ui.list{ items = s.bind.log },
     },
