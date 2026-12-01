@@ -3,6 +3,7 @@
 id          = "com.tab5os.usbcheck"
 name        = "USB check"
 version     = "1.0.0"
+api         = 2                       # uses API level 2 (on_resize, file handlers, list empty text)
 min_os      = "0.6"
 entry       = "main.lua"
 orientation = "landscape"

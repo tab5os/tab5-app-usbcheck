@@ -1,36 +1,60 @@
 -- USB check: what is on the USB-A port, and the M6 self-check (tb.usb).
+--   Enter on a device: details (a disk: mount / unmount, benchmark)
+--   T runs the self-check, C power-cycles the port, R refreshes, Ctrl+K clears the log
+--   Palette: the M8 check (developer mode), Show in Files for its capture
 local ui    = require "tb.ui"
 local usb   = require "tb.usb"
 local timer = require "tb.timer"
 local fs    = require "tb.fs"
+local apps  = require "tb.apps"
 
 local ID = "com.tab5os.usbcheck"
-local s = ui.state{ devs = {}, status = "", log = {} }
+local s = ui.state{ devs = {}, head = "", sub = "", status = "", log = {} }
+local cur_devs = {}
+local compact = false
+local last_saved = nil
 
-local function describe(d)
-  local extra = d.kind
-  if d.mounted then extra = extra .. ", mounted at usb:/" end
-  if d.hub_port > 0 then extra = extra .. ", hub port " .. d.hub_port end
-  return string.format("%s\t%s %s %s speed", d.name, d.vidpid, extra, d.speed)
+local KIND = { msc = "disk", keyboard = "keyboard", mouse = "mouse", serial = "serial", hub = "hub",
+               gamepad = "gamepad", midi = "MIDI", hid = "HID" }
+
+local function describe(d, short)
+  if short then return d.name .. "\t" .. d.vidpid end
+  local parts = { d.vidpid, KIND[d.kind] or d.kind, d.speed }
+  if d.mounted then parts[#parts + 1] = "usb:/" end
+  if d.hub_port > 0 then parts[#parts + 1] = "hub port " .. d.hub_port end
+  return d.name .. "\t" .. table.concat(parts, "  ")
 end
 
 local function refresh()
   local items = {}
   cur_devs = usb.devices()
-  for _, d in ipairs(cur_devs) do items[#items + 1] = describe(d) end
-  if #items == 0 then items[1] = "Nothing attached\tplug a device into USB-A" end
+  for _, d in ipairs(cur_devs) do items[#items + 1] = describe(d, compact) end
   s.devs = items
   local st = usb.status()
-  s.status = string.format("Power %s (%s), %d device(s), %d attach(es) since boot",
-                           st.vbus and "on" or "off", st.mode, st.devices, st.attaches)
+  s.head = #cur_devs == 0 and "USB-A port" or string.format("%d device%s on USB-A", #cur_devs, #cur_devs == 1 and "" or "s")
+  local pw, pl = st.vbus and "on" or "off", st.attaches == 1 and "" or "es"
+  if compact then
+    s.sub = string.format("Power %s · %d attach%s", pw, st.attaches, pl)
+  else
+    s.sub = string.format("Power %s (%s) · %d attach%s since boot", pw, st.mode, st.attaches, pl)
+  end
 end
 
-local function log(text)
-  local l = s.log
-  table.insert(l, 1, text)
-  if #l > 100 then table.remove(l) end
-  s.log = l
+-- The log is rebuilt at most 4 times a second (a self-check prints a burst).
+local log_lines, log_dirty, log_tmr = {}, false, nil
+local EMPTY_LOG = {}
+local function log_flush()
+  log_tmr = nil
+  if log_dirty then log_dirty = false s.log = #log_lines > 0 and log_lines or EMPTY_LOG end
 end
+local function log(text)
+  table.insert(log_lines, 1, os.date("%H:%M:%S  ") .. text)
+  if #log_lines > 100 then table.remove(log_lines) end
+  log_dirty = true
+  if not log_tmr then log_tmr = timer.after(250, log_flush) end
+end
+
+local function status(t) s.status = t or "" end
 
 -- ---- self-check ------------------------------------------------------------------
 
@@ -276,6 +300,7 @@ local function m8check()
       cap:stop()
       local st = cap:stats()
       local bytes, path = cap:save("data:/usb-m8.pcap")
+      if bytes then last_saved = "data:/usb-m8.pcap" end
       print("USBM8PCAP " .. tostring(path) .. " " .. tostring(bytes))
       report("capture", (st.records > 20 or not disk) and bytes and bytes >= 24,
              string.format("%d records, %d bytes, %d dropped%s; saved %s (%s bytes)", st.records, st.bytes, st.dropped,
@@ -329,71 +354,145 @@ end
 
 -- ---- UI ----------------------------------------------------------------------------------
 
-local cur_devs = {}
+local function open_disk(d, fn)
+  local h, err = usb.open(d)
+  if not h then status(d.name .. ": " .. tostring(err)) return end
+  fn(h)
+  h:close()
+  refresh()
+end
 
 local function inspect_dev(_, i)
   local d = cur_devs[i]
   if not d then return end
   local ds = usb.descriptors(d)
   local lines = {
-    string.format("%s (%s) · %s speed", d.name, d.vidpid, d.speed),
-    string.format("Class: %s · Kind: %s · Hub depth: %d", d.class, d.kind, d.depth or 0),
+    string.format("%s, %s speed, %s", d.vidpid, d.speed, d.hub_port > 0 and ("hub port " .. d.hub_port) or "root port"),
+    string.format("Class %s, %s", d.class, KIND[d.kind] or d.kind),
   }
   if ds then
-    lines[#lines + 1] = string.format("USB %s · MaxPower %d mA · %d interface(s)", ds.usb or "?", ds.power_ma or 0, #(ds.interfaces or {}))
+    lines[#lines + 1] = string.format("USB %s, %d mA, %d interface%s", ds.usb or "?", ds.power_ma or 0,
+                                      #(ds.interfaces or {}), #(ds.interfaces or {}) == 1 and "" or "s")
     for _, inf in ipairs(ds.interfaces or {}) do
-      lines[#lines + 1] = string.format("  IF %d: %s (%d ep)", inf.number, inf.kind, #(inf.endpoints or {}))
+      lines[#lines + 1] = string.format("Interface %d: %s, %d endpoint%s", inf.number, inf.kind, #(inf.endpoints or {}),
+                                        #(inf.endpoints or {}) == 1 and "" or "s")
     end
   end
   if d.kind == "msc" then
-    local c = ui.dialog(d.name, table.concat(lines, "\n"), { "Close", d.mounted and "Unmount" or "Mount", "Bench 256K" })
+    if d.mounted then lines[#lines + 1] = "Mounted at usb:/" end
+    local c = ui.dialog(d.name, table.concat(lines, "\n"), { "Close", d.mounted and "Unmount" or "Mount", "Benchmark" })
     if c == 2 then
-      local h = usb.open(d)
-      if h then
-        if d.mounted then h:unmount(); log("Unmounted " .. d.name) else h:mount(); log("Mounted " .. d.name) end
-        h:close()
-        refresh()
-      end
+      open_disk(d, function(h)
+        if d.mounted then h:unmount() log("Unmounted " .. d.name) else h:mount() log("Mounted " .. d.name) end
+      end)
     elseif c == 3 then
-      local h = usb.open(d)
-      if h then
-        log("Benchmarking " .. d.name .. " (256 KB)...")
+      open_disk(d, function(h)
+        status("Benchmarking " .. d.name .. " (256 KB)...")
         local b, err = h:bench(256 * 1024)
-        log(b and string.format("Bench: write %d KB/s, read %d KB/s, ok=%s", b.write_kbs, b.read_kbs, tostring(b.verified))
-              or ("Bench failed: " .. tostring(err)))
-        h:close()
-      end
+        local msg = b and string.format("%s: write %d KB/s, read %d KB/s%s", d.name, b.write_kbs, b.read_kbs,
+                                        b.verified and "" or ", verify FAILED")
+                    or ("Benchmark failed: " .. tostring(err))
+        log(msg)
+        status(msg)
+      end)
     end
   else
     ui.dialog(d.name, table.concat(lines, "\n"), { "OK" })
   end
 end
 
-local win = ui.window{
-  title = "USB check",
-  ui.split{ ratio = 0.5,
-    ui.list{ items = s.bind.devs, on_activate = inspect_dev },
-    ui.column{
-      ui.text{ s.bind.status, wrap = true },
-      ui.row{
-        ui.button{ "Self-check", key = "s", on_press = function() selfcheck() end },
-        ui.button{ "M8 check", key = "m", on_press = function() m8check() end },
-        ui.button{ "Cycle", key = "c", on_press = function() usb.cycle(); refresh() end },
-        ui.button{ "Clear", key = "Ctrl+K", on_press = function() s.log = {} end },
-      },
-      ui.list{ items = s.bind.log },
-    },
-  },
-}
+local denied = false
+local quiet_until = 0       -- attach/detach from a check's power cycles aren't news
+local function quiet() return running or timer.now() < quiet_until end
 
-usb.on("attach", function(d) log("attached: " .. describe(d)); refresh() end)
-usb.on("detach", function(d) log("detached: " .. d.name); refresh() end)
-usb.on("change", function(d) refresh() end)
-
-function on_command(id)
-  if id == "selfcheck" then selfcheck()
-  elseif id == "m8check" then m8check()
-  elseif id == "cycle" then usb.cycle(); refresh() end
+local function cycle()
+  if denied then status("USB access was denied") return end
+  status("Power-cycling the port...")
+  local c, err = usb.cycle()
+  refresh()
+  status(c and string.format("Power-cycled: devices back in %d ms", c.enum_ms) or ("Cycle failed: " .. tostring(err)))
 end
 
-refresh()
+local function run_check(fn, what)
+  if denied then status("USB access was denied") return end
+  if running then status("A check is already running") return end
+  status(what .. " running...")
+  fn()
+  quiet_until = timer.now() + 2000
+  local msg = string.format("%s %s", what, fails == 0 and "passed" or ("FAILED: " .. fails .. " step" .. (fails == 1 and "" or "s")))
+  log(msg)
+  status(msg)
+end
+
+local function reveal()
+  if not last_saved then status("Nothing saved yet") return end
+  local ok, err = apps.open(last_saved, "com.tab5os.files")
+  if not ok and err ~= "cancelled" then ok, err = apps.open((last_saved:gsub("[^/]+$", ""))) end
+  if not ok and err ~= "cancelled" then status("Files: " .. tostring(err)) end
+end
+
+local win = ui.window{
+  title = "USB check",
+  on_resize = function(w, width, height)
+    -- An overlay corner: the devices and the buttons; the log and details hide.
+    w:find("sub"):hide(height < 320)
+    w:find("log"):hide(height < 320)
+    local c = width < 720
+    if c ~= compact then
+      compact = c
+      w:find("b_check"):set_text(c and "Self-check" or "Run self-check")
+      w:find("b_cycle"):set_text(c and "Cycle" or "Power-cycle")
+      if not denied then pcall(refresh) end
+    end
+  end,
+  ui.column{ grow = 1,
+    ui.text{ s.bind.head, style = "title" },
+    ui.text{ s.bind.sub, id = "sub", style = "dim" },
+    ui.list{ items = s.bind.devs, grow = 1, on_activate = inspect_dev, id = "devs",
+             empty = "Nothing attached. Plug a device into the USB-A port." },
+    ui.row{
+      ui.button{ "Run self-check", id = "b_check", key = "t", on_press = function() run_check(selfcheck, "Self-check") end },
+      ui.button{ "Power-cycle", id = "b_cycle", key = "c", on_press = cycle },
+      ui.button{ "Refresh", key = "r", on_press = function()
+        if denied then status("USB access was denied") return end
+        refresh() status("Refreshed at " .. os.date("%H:%M:%S"))
+      end },
+    },
+    ui.list{ items = s.bind.log, id = "log", grow = 1, empty = "Self-check results and USB events show here" },
+    ui.text{ s.bind.status, style = "small" },
+  },
+}
+win:command{ id = "m8", title = "Run the M8 check (developer mode)", keys = "m",
+             fn = function() run_check(m8check, "M8 check") end }
+win:command{ id = "clear", title = "Clear log", keys = "Ctrl+K", fn = function()
+  log_lines, log_dirty = {}, false
+  s.log = EMPTY_LOG
+end }
+win:command{ id = "reveal", title = "Show capture in Files", keys = "Ctrl+Aa+S", fn = reveal }
+
+local function denied_state(err)
+  s.head, s.sub = "USB-A port", "No access to USB devices"
+  s.devs = {}
+  win:find("devs"):set_empty("USB access was denied. Allow it in App Manager.")
+  status((tostring(err):gsub("^.-:%d+: ", "")))
+end
+
+function on_command(id)
+  if denied then status("USB access was denied") return end
+  if id == "selfcheck" then run_check(selfcheck, "Self-check")
+  elseif id == "m8check" then run_check(m8check, "M8 check")
+  elseif id == "cycle" then cycle() end
+end
+
+s.log = EMPTY_LOG
+local ok, err = pcall(refresh)
+if not ok then
+  denied = true
+  denied_state(err)
+  return
+end
+-- A check power-cycles the port six times: its own lines are what matters then.
+usb.on("attach", function(d) if not quiet() then log("Attached " .. d.name .. " (" .. d.vidpid .. ")") end refresh() end)
+usb.on("detach", function(d) if not quiet() then log("Detached " .. d.name) end refresh() end)
+usb.on("change", function(d) refresh() end)
+status(#cur_devs == 0 and "Plug a device into USB-A, or press T to run the self-check" or "Enter on a device shows its details")
