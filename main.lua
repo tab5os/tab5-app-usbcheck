@@ -58,13 +58,17 @@ local function status(t) s.status = t or "" end
 
 -- ---- self-check ------------------------------------------------------------------
 
-local fails, running = 0, false
+local selfcheck_lib = require "tb.selfcheck"
+local cur_sc, running = nil, false
+
+local function start_sc()
+  cur_sc = selfcheck_lib.new(ID, {
+    on_emit = function(step, res, detail) log(res .. " " .. step .. ": " .. detail) end,
+  })
+end
 
 local function report(step, ok, detail)
-  local res = ok == "skip" and "SKIP" or ok and "PASS" or "FAIL"
-  if res == "FAIL" then fails = fails + 1 end
-  print(string.format("SELFCHECK %s %s %s %s", ID, step, res, detail or ""))
-  log(res .. " " .. step .. ": " .. (detail or ""))
+  cur_sc:report(step, ok, detail)
 end
 
 local function find(kind)
@@ -162,7 +166,8 @@ end
 
 local function selfcheck()
   if running then return end
-  running, fails = true, 0
+  running = true
+  start_sc()
   local st = usb.status()
   report("host", st.installed and st.vbus and st.port,
          string.format("mode=%s vbus=%s port=%s, host stack internal RAM %d KB", st.mode, tostring(st.vbus),
@@ -208,7 +213,7 @@ local function selfcheck()
   report("ram", st.int_low >= 60 * 1024,
          string.format("internal RAM low %d KB, now %d KB (floor 60 KB); host stack cost %d KB",
                        st.int_low // 1024, st.int_free // 1024, st.int_cost // 1024))
-  print(string.format("SELFCHECK %s DONE %s", ID, fails == 0 and "PASS" or "FAIL"))
+  cur_sc:done()
   running = false
   refresh()
 end
@@ -220,7 +225,8 @@ local function hexs(s) return (s:gsub(".", function(c) return string.format("%02
 
 local function m8check()
   if running then return end
-  running, fails = true, 0
+  running = true
+  start_sc()
   local ok, err = pcall(function()
     local devs = usb.devices()
     if #devs == 0 then
@@ -347,7 +353,7 @@ local function m8check()
     skip_unless("ethernet", "ethernet", "CDC-ECM/NCM adapter (spike S15)")
   end)
   if not ok then report("m8", false, tostring(err)) end
-  print(string.format("SELFCHECK %s DONE %s", ID, fails == 0 and "PASS" or "FAIL"))
+  cur_sc:done()
   running = false
   refresh()
 end
@@ -449,11 +455,11 @@ local win = ui.window{
     ui.text{ s.bind.head, style = "title" },
     ui.text{ s.bind.sub, id = "sub", style = "dim" },
     ui.list{ items = s.bind.devs, grow = 1, on_activate = inspect_dev, id = "devs",
-             empty = "Nothing attached. Plug a device into the USB-A port." },
+             empty = "No USB devices" },
     ui.row{
-      ui.button{ "Run self-check", id = "b_check", key = "t", on_press = function() run_check(selfcheck, "Self-check") end },
-      ui.button{ "Power-cycle", id = "b_cycle", key = "c", on_press = cycle },
-      ui.button{ "Refresh", key = "r", on_press = function()
+      ui.button{ ui.icon.ok .. "  Self-check", id = "b_check", key = "t", on_press = function() run_check(selfcheck, "Self-check") end },
+      ui.button{ ui.icon.power .. "  Cycle", id = "b_cycle", key = "c", on_press = cycle },
+      ui.button{ ui.icon.refresh, key = "r", on_press = function()
         if denied then status("USB access was denied") return end
         refresh() status("Refreshed at " .. os.date("%H:%M:%S"))
       end },
@@ -495,4 +501,4 @@ end
 usb.on("attach", function(d) if not quiet() then log("Attached " .. d.name .. " (" .. d.vidpid .. ")") end refresh() end)
 usb.on("detach", function(d) if not quiet() then log("Detached " .. d.name) end refresh() end)
 usb.on("change", function(d) refresh() end)
-status(#cur_devs == 0 and "Plug a device into USB-A, or press T to run the self-check" or "Enter on a device shows its details")
+status(#cur_devs == 0 and "No USB-A device" or "")
